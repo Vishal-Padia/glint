@@ -44,3 +44,26 @@ def train_step(student, teacher, optimizer, prompt_ids, completion_ids, micro_ba
     grad_norm = torch.nn.utils.clip_grad_norm_(student.parameters(), max_grad_norm)
     optimizer.step()
     return {"kl" : kl_sum, "grad_norm": grad_norm.item(), "tokens": n_total}
+
+
+def sample(llm, messages, n=4, max_tokens=1024):
+    """n completions per chat prompt from the current student; flat lists ready for train_step"""
+    from vllm import SamplingParams
+
+    params = SamplingParams(n=n, temperature=1.0, top_p=0.99, max_tokens=max_tokens)
+    prompt_ids, completion_ids, texts = [], [], []
+    for out in llm.chat(messages, params, use_tqdm=False):
+        for c in out.outputs:
+            if len(c.token_ids) == 0:  # an instant EOS has no tokens to score
+                continue
+            prompt_ids.append(list(out.prompt_token_ids))
+            completion_ids.append(list(c.token_ids))
+            texts.append(c.text)
+    return prompt_ids, completion_ids, texts
+
+
+def sync_weights(student, llm):
+    """copy the student's fp32 master weights into vLLM as bf16, one tensor at a time"""
+    weights = ((name, p.detach().bfloat16()) for name, p in student.named_parameters())
+    llm.collective_rpc("reload_weights", kwargs={"weights_iterator": weights})
+    llm.reset_prefix_cache()  # cached KV was computed by the old weights

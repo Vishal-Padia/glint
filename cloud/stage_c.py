@@ -26,7 +26,8 @@ def log(msg):
 def checks(what: str):
     log("container started; GPU:")
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
-    env = {**os.environ, "PYTHONPATH": "/glint"}
+    # Keep vLLM's engine in this process so weight sync passes GPU tensors by reference.
+    env = {**os.environ, "PYTHONPATH": "/glint", "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
     log(f"=== running '{what}' (cloud/stage_c_checks.py) inside the prime-rl venv")
     t = time.time()
     r = subprocess.run([PY, "/glint/stage_c_checks.py", what, E0_ROLLOUTS], cwd="/glint", env=env)

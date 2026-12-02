@@ -5,7 +5,7 @@ import time
 import torch
 from transformers import AutoModelForCausalLM
 
-from glint.distill import kl_loss, train_step
+from glint.distill import kl_loss, sample, sync_weights, train_step
 
 STUDENT, TEACHER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct"
 N = 32
@@ -119,5 +119,113 @@ def overfit(rollouts, steps=30, lr=1e-5):
     log("OVERFIT OK")
 
 
+def sync(rollouts, n_seqs=4, noise=0.5):
+    from datasets import load_dataset
+    from vllm import LLM, SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    rows = [json.loads(l) for l in open(rollouts)][:N]
+    prompts, completions = [r["prompt_ids"] for r in rows], [r["completion_ids"] for r in rows]
+    seqs = [p + c for p, c in zip(prompts[:n_seqs], completions[:n_seqs])]
+    starts = [len(p) for p in prompts[:n_seqs]]
+
+    t = time.time()
+    log(f"=== setup: vLLM engine for {STUDENT}, in-process, gpu_memory_utilization=0.35")
+    llm = LLM(STUDENT, dtype="bfloat16", max_model_len=4096, gpu_memory_utilization=0.35, seed=0)
+    log(f"vLLM up in {time.time() - t:.0f}s, torch sees {torch.cuda.memory_allocated() / 2**30:.1f} GiB allocated "
+        f"(vLLM's own pool not included), {torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
+
+    t = time.time()
+    log(f"=== setup: loading student {STUDENT} in fp32 (master weights) + teacher {TEACHER} in bf16")
+    student = AutoModelForCausalLM.from_pretrained(STUDENT, dtype=torch.float32).cuda()
+    student.gradient_checkpointing_enable()
+    teacher = AutoModelForCausalLM.from_pretrained(TEACHER, dtype=torch.bfloat16).cuda().eval()
+    teacher.requires_grad_(False)
+    log(f"loaded in {time.time() - t:.0f}s, {torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
+
+    # Log-prob of each completion token under vLLM and under the HF student; same tokens, compare.
+    def vllm_lp():
+        params = SamplingParams(max_tokens=1, prompt_logprobs=1)
+        outs = llm.generate([TokensPrompt(prompt_token_ids=s) for s in seqs], params, use_tqdm=False)
+        return [torch.tensor([d[tok].logprob for d, tok in zip(o.prompt_logprobs[p:], s[p:])])
+                for o, s, p in zip(outs, seqs, starts)]
+
+    @torch.no_grad()
+    def hf_lp():
+        student.eval()
+        res = []
+        for s, p in zip(seqs, starts):
+            ids = torch.tensor([s], device="cuda")
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                logits = student(ids).logits[0, p - 1:-1].float()
+            res.append(logits.log_softmax(-1).gather(1, ids[0, p:, None])[:, 0].cpu())
+        student.train()
+        return res
+
+    def gap(a, b):  # mean |log-prob difference| per completion token
+        return (torch.cat(a) - torch.cat(b)).abs().mean().item()
+
+    def do_sync(why):
+        torch.cuda.synchronize()
+        t = time.time()
+        sync_weights(student, llm)
+        torch.cuda.synchronize()
+        log(f"sync_weights ({why}) took {time.time() - t:.2f}s")
+
+    n_tok = sum(len(s) - p for s, p in zip(seqs, starts))
+    log(f"comparing per-token log-probs on {n_seqs} E0 sequences ({n_tok} completion tokens)")
+
+    log("=== check 1/4: fresh engine vs fresh HF student (same weights, so only bf16 noise)")
+    base = gap(vllm_lp(), hf_lp())
+    log(f"check 1: |vLLM - HF| {base:.4f} nats/token  <- the noise floor")
+
+    log(f"=== check 2/4: add noise ({noise} x each tensor's std) to the HF student, sync, compare")
+    original = {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}
+    with torch.no_grad():
+        for p_ in student.parameters():
+            p_.add_(torch.randn_like(p_) * p_.std() * noise)
+    stale = gap(vllm_lp(), hf_lp())
+    do_sync("noisy weights")
+    synced = gap(vllm_lp(), hf_lp())
+    log(f"check 2: before sync |vLLM - HF| {stale:.4f}, after sync {synced:.4f}")
+
+    log("=== check 3/4: restore the original weights, sync back, one real train_step (lr 1e-5), sync")
+    student.load_state_dict(original)
+    del original
+    do_sync("restore original")
+    restored = gap(vllm_lp(), hf_lp())
+    log(f"check 3: after restoring |vLLM - HF| {restored:.4f} (should be back at the noise floor {base:.4f})")
+    before_step = vllm_lp()
+    optimizer = torch.optim.AdamW(student.parameters(), lr=1e-5, weight_decay=0.0)
+    out = train_step(student, teacher, optimizer, prompts, completions)
+    log(f"train_step: kl {out['kl']:.5f} grad_norm {out['grad_norm']:.3f}, "
+        f"peak GPU (torch) {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB, "
+        f"{torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
+    after_step_hf = hf_lp()
+    stale_step = gap(before_step, after_step_hf)
+    do_sync("after train_step")
+    synced_step = gap(vllm_lp(), after_step_hf)
+    log(f"check 3: one real step: stale vLLM vs new HF {stale_step:.4f}, synced vLLM vs new HF {synced_step:.4f}")
+
+    log("=== check 4/4: sample() smoke test on 8 GSM8K train questions, n=4")
+    gsm = load_dataset("openai/gsm8k", "main", split="train").select(range(8))
+    messages = [[{"role": "user", "content": r["question"] + "\nPlease reason step by step, "
+                  "and put your final answer within \\boxed{}."}] for r in gsm]
+    t = time.time()
+    p_ids, c_ids, texts = sample(llm, messages, n=4, max_tokens=1024)
+    lens = [len(c) for c in c_ids]
+    log(f"check 4: {len(c_ids)} completions in {time.time() - t:.1f}s, lengths {min(lens)}-{max(lens)} "
+        f"(mean {sum(lens) / len(lens):.0f}), {len(set(texts))} distinct texts")
+    log(f"check 4: first completion: {texts[0][:200]!r}")
+
+    log("=== verdict")
+    # Check 2 is logged, not asserted: a 0.5-std-noise model is chaotic, so bf16 vs fp32 rounding alone
+    # gives a big gap there. The restore and the real step are the tests that matter.
+    ok = (stale > 2 * synced and restored < 2 * base + 1e-3 and synced_step < 2 * base + 1e-3
+          and stale_step > 3 * synced_step and len(c_ids) == 32 and len(set(texts)) > 1)
+    assert ok, "sync checks failed"
+    log("SYNC OK")
+
+
 if __name__ == "__main__":
-    overfit(sys.argv[2]) if sys.argv[1] == "overfit" else main(sys.argv[2])
+    {"overfit": overfit, "sync": sync}.get(sys.argv[1], main)(sys.argv[2])
