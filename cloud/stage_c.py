@@ -23,19 +23,19 @@ def log(msg):
 
 
 @app.function(gpu="H100", timeout=30 * 60, volumes={"/cache": hf_cache, "/runs": runs})
-def checks():
+def checks(what: str):
     log("container started; GPU:")
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
     env = {**os.environ, "PYTHONPATH": "/glint"}
-    log("=== running kl_loss checks (cloud/stage_c_checks.py) inside the prime-rl venv")
+    log(f"=== running '{what}' (cloud/stage_c_checks.py) inside the prime-rl venv")
     t = time.time()
-    r = subprocess.run([PY, "/glint/stage_c_checks.py", E0_ROLLOUTS], cwd="/glint", env=env)
-    log(f"=== kl_loss checks finished in {time.time() - t:.0f}s, exit code {r.returncode}")
+    r = subprocess.run([PY, "/glint/stage_c_checks.py", what, E0_ROLLOUTS], cwd="/glint", env=env)
+    log(f"=== '{what}' finished in {time.time() - t:.0f}s, exit code {r.returncode}")
     assert r.returncode == 0, "checks failed"
 
 
 @app.local_entrypoint()
-def main():
-    log("launching Stage C kl_loss checks on a Modal H100 (image build first if anything changed)")
-    checks.remote()
+def main(what: str = "overfit"):
+    log(f"launching Stage C '{what}' on a Modal H100 (image build first if anything changed)")
+    checks.remote(what)
     log("done")

@@ -5,7 +5,7 @@ import time
 import torch
 from transformers import AutoModelForCausalLM
 
-from glint.distill import kl_loss
+from glint.distill import kl_loss, train_step
 
 STUDENT, TEACHER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct"
 N = 32
@@ -81,5 +81,43 @@ def main(rollouts):
     log("KL_LOSS OK")
 
 
+def overfit(rollouts, steps=30, lr=1e-5):
+    log(f"=== setup: reading E0 rollouts from {rollouts}")
+    rows = [json.loads(l) for l in open(rollouts)][:N]
+    prompts, completions = [r["prompt_ids"] for r in rows], [r["completion_ids"] for r in rows]
+    log(f"fixed batch: {N} sequences, {sum(map(len, completions))} completion tokens, reused every step")
+
+    t = time.time()
+    log(f"=== setup: loading student {STUDENT} in fp32 (master weights)")
+    student = AutoModelForCausalLM.from_pretrained(STUDENT, dtype=torch.float32).cuda()
+    student.gradient_checkpointing_enable()
+    student.train()  # HF only checkpoints in training mode
+    log(f"student loaded in {time.time() - t:.0f}s, GPU memory {torch.cuda.memory_allocated() / 2**30:.1f} GiB")
+    t = time.time()
+    log(f"=== setup: loading teacher {TEACHER} in bf16 (frozen)")
+    teacher = AutoModelForCausalLM.from_pretrained(TEACHER, dtype=torch.bfloat16).cuda().eval()
+    teacher.requires_grad_(False)
+    log(f"teacher loaded in {time.time() - t:.0f}s, GPU memory {torch.cuda.memory_allocated() / 2**30:.1f} GiB")
+    optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=0.0)
+    log(f"optimizer: AdamW lr={lr}, no weight decay; micro-batch 16, grad clip 1.0")
+
+    log(f"=== overfit: {steps} steps on the same batch")
+    history = []
+    for step in range(1, steps + 1):
+        t = time.time()
+        out = train_step(student, teacher, optimizer, prompts, completions)
+        torch.cuda.synchronize()
+        history.append(out["kl"])
+        log(f"step {step:2d}/{steps}  kl {out['kl']:.5f}  grad_norm {out['grad_norm']:.3f}  "
+            f"{time.time() - t:.2f}s  GPU mem {torch.cuda.memory_allocated() / 2**30:.1f} GiB "
+            f"(peak {torch.cuda.max_memory_allocated() / 2**30:.1f})")
+
+    log("=== verdict")
+    log(f"kl: step 1 {history[0]:.5f} -> step {steps} {history[-1]:.5f} ({history[-1] / history[0]:.0%} of start)")
+    assert all(map(lambda x: x == x, history)), "NaN in kl"
+    assert history[-1] < 0.5 * history[0], "kl did not halve on a fixed batch"
+    log("OVERFIT OK")
+
+
 if __name__ == "__main__":
-    main(sys.argv[1])
+    overfit(sys.argv[2]) if sys.argv[1] == "overfit" else main(sys.argv[2])
