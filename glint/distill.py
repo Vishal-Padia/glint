@@ -1,3 +1,5 @@
+import time
+
 import torch
 
 from glint.kl_kernel import reverse_kl_fused
@@ -67,3 +69,22 @@ def sync_weights(student, llm):
     weights = ((name, p.detach().bfloat16()) for name, p in student.named_parameters())
     llm.collective_rpc("reload_weights", kwargs={"weights_iterator": weights})
     llm.reset_prefix_cache()  # cached KV was computed by the old weights
+
+
+def train(student, teacher, llm, optimizer, batches, evaluate, eval_every=20, n=4, max_tokens=1024, log=print):
+    """the on-policy loop: sample from the current student, train on it, sync, repeat; evaluate every eval_every steps"""
+    log({"step": 0, **evaluate()})
+    for step, messages in enumerate(batches, 1):
+        t0 = time.time()
+        prompt_ids, completion_ids, _ = sample(llm, messages, n, max_tokens)
+        t1 = time.time()
+        out = train_step(student, teacher, optimizer, prompt_ids, completion_ids)
+        t2 = time.time()
+        sync_weights(student, llm)
+        t3 = time.time()
+        lens = [len(c) for c in completion_ids]
+        log({"step": step, **out, "completions": len(lens), "mean_len": sum(lens) / len(lens),
+             "truncated": sum(l >= max_tokens for l in lens),
+             "t_sample": t1 - t0, "t_train": t2 - t1, "t_sync": t3 - t2})
+        if step % eval_every == 0:
+            log({"step": step, **evaluate()})

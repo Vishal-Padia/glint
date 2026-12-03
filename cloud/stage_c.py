@@ -12,6 +12,8 @@ image = (
     .add_local_python_source("images")
     .add_local_dir(ROOT / "glint", "/glint/glint")
     .add_local_file(ROOT / "cloud" / "stage_c_checks.py", "/glint/stage_c_checks.py")
+    .add_local_file(ROOT / "cloud" / "stage_c_train.py", "/glint/stage_c_train.py")
+    .add_local_file(ROOT / "cloud" / "e0_worker.py", "/glint/e0_worker.py")
 )
 hf_cache = modal.Volume.from_name("glint-hf-cache", create_if_missing=True)
 runs = modal.Volume.from_name("glint-runs", create_if_missing=True)
@@ -35,8 +37,26 @@ def checks(what: str):
     assert r.returncode == 0, "checks failed"
 
 
+@app.function(gpu="H100", timeout=3 * 60 * 60, volumes={"/cache": hf_cache, "/runs": runs})
+def train(steps: int, eval_every: int, eval_n: int):
+    log("container started; GPU:")
+    subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
+    out = f"/runs/stage_c/{time.strftime('%Y%m%d-%H%M%S')}-{steps}steps"
+    env = {**os.environ, "PYTHONPATH": "/glint", "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
+    log(f"=== training run (cloud/stage_c_train.py), output {out} on the glint-runs volume")
+    t = time.time()
+    r = subprocess.run([PY, "/glint/stage_c_train.py", out, str(steps), str(eval_every), str(eval_n)],
+                       cwd="/glint", env=env)
+    runs.commit()
+    log(f"=== training finished in {(time.time() - t) / 60:.1f} min, exit code {r.returncode}")
+    assert r.returncode == 0, "training failed"
+
+
 @app.local_entrypoint()
-def main(what: str = "overfit"):
+def main(what: str = "overfit", steps: int = 5, eval_every: int = 5, eval_n: int = 50):
     log(f"launching Stage C '{what}' on a Modal H100 (image build first if anything changed)")
-    checks.remote(what)
+    if what == "train":
+        train.remote(steps, eval_every, eval_n)
+    else:
+        checks.remote(what)
     log("done")
