@@ -13,6 +13,7 @@ image = (
     .add_local_dir(ROOT / "glint", "/glint/glint")
     .add_local_file(ROOT / "cloud" / "stage_c_checks.py", "/glint/stage_c_checks.py")
     .add_local_file(ROOT / "cloud" / "stage_c_train.py", "/glint/stage_c_train.py")
+    .add_local_file(ROOT / "cloud" / "stage_c_warmstart.py", "/glint/stage_c_warmstart.py")
     .add_local_file(ROOT / "cloud" / "e0_worker.py", "/glint/e0_worker.py")
 )
 hf_cache = modal.Volume.from_name("glint-hf-cache", create_if_missing=True)
@@ -38,25 +39,37 @@ def checks(what: str):
 
 
 @app.function(gpu="H100", timeout=3 * 60 * 60, volumes={"/cache": hf_cache, "/runs": runs})
-def train(steps: int, eval_every: int, eval_n: int, lr: float):
+def train(steps: int, eval_every: int, eval_n: int, lr: float, warmstart: bool):
     log("container started; GPU:")
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
-    out = f"/runs/stage_c/{time.strftime('%Y%m%d-%H%M%S')}-{steps}steps-lr{lr:g}"
+    out = f"/runs/stage_c/{time.strftime('%Y%m%d-%H%M%S')}-{'warm-' if warmstart else ''}{steps}steps-lr{lr:g}"
     env = {**os.environ, "PYTHONPATH": "/glint", "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
-    log(f"=== training run (cloud/stage_c_train.py), output {out} on the glint-runs volume")
-    t = time.time()
-    r = subprocess.run([PY, "/glint/stage_c_train.py", out, str(steps), str(eval_every), str(eval_n), str(lr)],
-                       cwd="/glint", env=env)
-    runs.commit()
-    log(f"=== training finished in {(time.time() - t) / 60:.1f} min, exit code {r.returncode}")
-    assert r.returncode == 0, "training failed"
+    log(f"output {out} on the glint-runs volume")
+
+    def run(name, *args):
+        # One process per stage: vLLM doesn't reliably free the GPU in-process.
+        log(f"=== {name}")
+        t = time.time()
+        r = subprocess.run([PY, *args], cwd="/glint", env=env)
+        runs.commit()
+        log(f"=== {name} finished in {(time.time() - t) / 60:.1f} min, exit code {r.returncode}")
+        assert r.returncode == 0, f"{name} failed"
+
+    init = []
+    if warmstart:
+        run("warm-start 1/2: teacher answers unused GSM8K train questions", "/glint/stage_c_warmstart.py", "gen", out)
+        run("warm-start 2/2: SFT the student on the correct ones", "/glint/stage_c_warmstart.py", "sft", out)
+        init = [f"{out}/warm"]
+    run("on-policy training (cloud/stage_c_train.py)", "/glint/stage_c_train.py",
+        out, str(steps), str(eval_every), str(eval_n), str(lr), *init)
 
 
 @app.local_entrypoint()
-def main(what: str = "overfit", steps: int = 5, eval_every: int = 5, eval_n: int = 50, lr: float = 2e-6):
+def main(what: str = "overfit", steps: int = 5, eval_every: int = 5, eval_n: int = 50, lr: float = 2e-6,
+         warmstart: bool = False):
     log(f"launching Stage C '{what}' on a Modal H100 (image build first if anything changed)")
     if what == "train":
-        train.remote(steps, eval_every, eval_n, lr)
+        train.remote(steps, eval_every, eval_n, lr, warmstart)
     else:
         checks.remote(what)
     log("done")

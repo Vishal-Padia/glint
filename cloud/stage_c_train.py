@@ -21,7 +21,7 @@ def log(msg):
     print(f"[{time.strftime('%H:%M:%S', time.gmtime())} UTC] {msg}", flush=True)
 
 
-def main(out, steps, eval_every, eval_n, lr):
+def main(out, steps, eval_every, eval_n, lr, init=STUDENT):
     Path(out).mkdir(parents=True, exist_ok=True)
     metrics = open(Path(out) / "metrics.jsonl", "a")
     log(f"output: {out}; {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
@@ -37,13 +37,13 @@ def main(out, steps, eval_every, eval_n, lr):
     log(f"{len(train_rows)} train questions ({need} used), {len(test_rows)} test questions")
 
     t = time.time()
-    log(f"=== setup: vLLM engine for {STUDENT}, in-process, gpu_memory_utilization=0.35")
-    llm = LLM(STUDENT, dtype="bfloat16", max_model_len=4096, gpu_memory_utilization=0.35, seed=0)
+    log(f"=== setup: vLLM engine for {init}, in-process, gpu_memory_utilization=0.35")
+    llm = LLM(init, dtype="bfloat16", max_model_len=4096, gpu_memory_utilization=0.35, seed=0)
     log(f"vLLM up in {time.time() - t:.0f}s, {torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
 
     t = time.time()
-    log(f"=== setup: student {STUDENT} in fp32 (master weights), teacher {TEACHER} in bf16 (frozen)")
-    student = AutoModelForCausalLM.from_pretrained(STUDENT, dtype=torch.float32).cuda()
+    log(f"=== setup: student {init} in fp32 (master weights), teacher {TEACHER} in bf16 (frozen)")
+    student = AutoModelForCausalLM.from_pretrained(init, dtype=torch.float32).cuda()
     student.gradient_checkpointing_enable()
     student.train()  # HF only checkpoints in training mode
     teacher = AutoModelForCausalLM.from_pretrained(TEACHER, dtype=torch.bfloat16).cuda().eval()
@@ -115,4 +115,4 @@ def main(out, steps, eval_every, eval_n, lr):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]))
+    main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), *sys.argv[6:])
