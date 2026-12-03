@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForCausalLM
+from transformers import AutoModelForCausalLM, AutoTokenizer
 from vllm import LLM, SamplingParams
 
 from e0_worker import grade_gsm8k
@@ -14,23 +14,24 @@ from glint.distill import kl_loss, train
 
 STUDENT, TEACHER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct"
 SUFFIX = "\nPlease reason step by step, and put your final answer within \\boxed{}."
-LR, PROMPTS_PER_STEP, N, MAX_TOKENS = 2e-6, 32, 4, 1024
+PROMPTS_PER_STEP, N, MAX_TOKENS = 32, 4, 1024
 
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S', time.gmtime())} UTC] {msg}", flush=True)
 
 
-def main(out, steps, eval_every, eval_n):
+def main(out, steps, eval_every, eval_n, lr):
     Path(out).mkdir(parents=True, exist_ok=True)
     metrics = open(Path(out) / "metrics.jsonl", "a")
-    log(f"output: {out}; {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {LR}, "
+    log(f"output: {out}; {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
         f"eval every {eval_every} steps on {eval_n} GSM8K test questions")
 
     log("=== setup: GSM8K train (shuffled, seed 0) and test")
     train_rows = list(load_dataset("openai/gsm8k", "main", split="train"))
     random.Random(0).shuffle(train_rows)
-    test_rows = list(load_dataset("openai/gsm8k", "main", split="test").select(range(eval_n)))
+    all_test = list(load_dataset("openai/gsm8k", "main", split="test"))
+    test_rows = all_test[:eval_n]
     need = steps * PROMPTS_PER_STEP
     assert need <= len(train_rows), f"{need} prompts needed, GSM8K train has {len(train_rows)}"
     log(f"{len(train_rows)} train questions ({need} used), {len(test_rows)} test questions")
@@ -47,16 +48,18 @@ def main(out, steps, eval_every, eval_n):
     student.train()  # HF only checkpoints in training mode
     teacher = AutoModelForCausalLM.from_pretrained(TEACHER, dtype=torch.bfloat16).cuda().eval()
     teacher.requires_grad_(False)
-    optimizer = torch.optim.AdamW(student.parameters(), lr=LR, weight_decay=0.0)
+    optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=0.0)
     log(f"loaded in {time.time() - t:.0f}s, {torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
 
     def chat(rows):
         return [[{"role": "user", "content": r["question"] + SUFFIX}] for r in rows]
 
-    eval_msgs = chat(test_rows)
-    eval_items = [{"answer": r["answer"].split("####")[-1].strip()} for r in test_rows]
+    def items(rows):
+        return [{"answer": r["answer"].split("####")[-1].strip()} for r in rows]
 
-    def evaluate():
+    eval_msgs, eval_items = chat(test_rows), items(test_rows)
+
+    def evaluate(eval_msgs=eval_msgs, eval_items=eval_items):
         # Greedy answers from the current student (vLLM holds its synced weights), graded like E0,
         # then the exact reverse KL to the teacher on those answers, token-weighted.
         log(f"eval: greedy answers on {len(eval_msgs)} test questions")
@@ -97,6 +100,19 @@ def main(out, steps, eval_every, eval_n):
     train(student, teacher, llm, optimizer, batches, evaluate, eval_every, N, MAX_TOKENS, log=record)
     log(f"=== done: {steps} steps in {(time.time() - t) / 60:.1f} min; metrics in {out}/metrics.jsonl")
 
+    log(f"=== final eval on the full GSM8K test set ({len(all_test)} questions; E0 student baseline: 74.8%, KL 0.115)")
+    final = evaluate(chat(all_test), items(all_test))
+    metrics.write(json.dumps({"step": steps, "final_full_test": True, **final}) + "\n")
+    metrics.flush()
+    log(f"final: GSM8K acc {final['eval_acc']:.1%}, held-out KL {final['eval_kl']:.4f} nats/token, "
+        f"mean len {final['eval_mean_len']:.0f}, {final['eval_truncated']} truncated, {final['t_eval']:.0f}s")
+
+    t = time.time()
+    log(f"=== saving the student in bf16 to {out}/student")
+    student.to(torch.bfloat16).save_pretrained(Path(out) / "student")
+    AutoTokenizer.from_pretrained(STUDENT).save_pretrained(Path(out) / "student")
+    log(f"saved in {time.time() - t:.0f}s")
+
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
+    main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]))

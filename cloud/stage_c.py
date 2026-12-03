@@ -38,14 +38,14 @@ def checks(what: str):
 
 
 @app.function(gpu="H100", timeout=3 * 60 * 60, volumes={"/cache": hf_cache, "/runs": runs})
-def train(steps: int, eval_every: int, eval_n: int):
+def train(steps: int, eval_every: int, eval_n: int, lr: float):
     log("container started; GPU:")
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
-    out = f"/runs/stage_c/{time.strftime('%Y%m%d-%H%M%S')}-{steps}steps"
+    out = f"/runs/stage_c/{time.strftime('%Y%m%d-%H%M%S')}-{steps}steps-lr{lr:g}"
     env = {**os.environ, "PYTHONPATH": "/glint", "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
     log(f"=== training run (cloud/stage_c_train.py), output {out} on the glint-runs volume")
     t = time.time()
-    r = subprocess.run([PY, "/glint/stage_c_train.py", out, str(steps), str(eval_every), str(eval_n)],
+    r = subprocess.run([PY, "/glint/stage_c_train.py", out, str(steps), str(eval_every), str(eval_n), str(lr)],
                        cwd="/glint", env=env)
     runs.commit()
     log(f"=== training finished in {(time.time() - t) / 60:.1f} min, exit code {r.returncode}")
@@ -53,10 +53,10 @@ def train(steps: int, eval_every: int, eval_n: int):
 
 
 @app.local_entrypoint()
-def main(what: str = "overfit", steps: int = 5, eval_every: int = 5, eval_n: int = 50):
+def main(what: str = "overfit", steps: int = 5, eval_every: int = 5, eval_n: int = 50, lr: float = 2e-6):
     log(f"launching Stage C '{what}' on a Modal H100 (image build first if anything changed)")
     if what == "train":
-        train.remote(steps, eval_every, eval_n)
+        train.remote(steps, eval_every, eval_n, lr)
     else:
         checks.remote(what)
     log("done")
