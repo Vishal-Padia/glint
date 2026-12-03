@@ -1,7 +1,8 @@
+import argparse
 import json
 import random
-import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import torch
@@ -9,45 +10,64 @@ from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from vllm import LLM, SamplingParams
 
-from e0_worker import grade_gsm8k
+from e0_worker import grade_gsm8k, grade_humaneval, load_tasks
 from glint.distill import kl_loss, train
 
-STUDENT, TEACHER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct"
+STUDENT, TEACHER, CODER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-Coder-7B-Instruct"
 SUFFIX = "\nPlease reason step by step, and put your final answer within \\boxed{}."
-PROMPTS_PER_STEP, N, MAX_TOKENS = 32, 4, 1024
+CODE_SUFFIX = "\nReturn the whole function in one ```python code block."
+PROMPTS_PER_STEP, N, MAX_TOKENS, CODE_MAX_TOKENS = 32, 4, 1024, 768
+VLLM_GIB = 28  # the student's vLLM engine: weights + KV cache, the same on an H100 or an H200
+# math: GSM8K only, general teacher (the earlier runs). The mix modes split each step between GSM8K and MBPP;
+# mix-general sends both to the general teacher (the control), mix-routed sends MBPP to the coder.
+MODES = ("math", "mix-general", "mix-routed")
 
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S', time.gmtime())} UTC] {msg}", flush=True)
 
 
-def main(out, steps, eval_every, eval_n, lr, init=STUDENT):
+def main(out, steps, eval_every, eval_n, lr, init, mode):
     Path(out).mkdir(parents=True, exist_ok=True)
     metrics = open(Path(out) / "metrics.jsonl", "a")
-    log(f"output: {out}; {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
-        f"eval every {eval_every} steps on {eval_n} GSM8K test questions")
+    mixed = mode != "math"
+    log(f"output: {out}; mode {mode}, {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
+        f"eval every {eval_every} steps on {eval_n} GSM8K test questions{' + all of HumanEval' if mixed else ''}")
 
-    log("=== setup: GSM8K train (shuffled, seed 0) and test")
+    log("=== setup: GSM8K train (shuffled, seed 0) and test" + (", MBPP (all splits, shuffled), HumanEval" if mixed else ""))
     train_rows = list(load_dataset("openai/gsm8k", "main", split="train"))
     random.Random(0).shuffle(train_rows)
     all_test = list(load_dataset("openai/gsm8k", "main", split="test"))
     test_rows = all_test[:eval_n]
-    need = steps * PROMPTS_PER_STEP
-    assert need <= len(train_rows), f"{need} prompts needed, GSM8K train has {len(train_rows)}"
-    log(f"{len(train_rows)} train questions ({need} used), {len(test_rows)} test questions")
+    n_math = PROMPTS_PER_STEP // 2 if mixed else PROMPTS_PER_STEP
+    assert steps * n_math <= len(train_rows), f"{steps * n_math} prompts needed, GSM8K train has {len(train_rows)}"
+    if mixed:
+        mbpp = [r for split in ("train", "validation", "test", "prompt")
+                for r in load_dataset("google-research-datasets/mbpp", "full", split=split)]
+        random.Random(0).shuffle(mbpp)
+        humaneval = load_tasks(0)["humaneval"]
+        log(f"{len(mbpp)} MBPP problems, cycled: {steps * (PROMPTS_PER_STEP - n_math) / len(mbpp):.1f} passes; "
+            f"{len(humaneval)} HumanEval problems")
+    log(f"{len(train_rows)} GSM8K train questions ({steps * n_math} used), {len(test_rows)} test questions")
 
     t = time.time()
-    log(f"=== setup: vLLM engine for {init}, in-process, gpu_memory_utilization=0.35")
-    llm = LLM(init, dtype="bfloat16", max_model_len=4096, gpu_memory_utilization=0.35, seed=0)
+    util = VLLM_GIB / (torch.cuda.mem_get_info()[1] / 2**30)
+    log(f"=== setup: vLLM engine for {init}, in-process, {VLLM_GIB} GiB (gpu_memory_utilization={util:.2f})")
+    llm = LLM(init, dtype="bfloat16", max_model_len=4096, gpu_memory_utilization=util, seed=0)
     log(f"vLLM up in {time.time() - t:.0f}s, {torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
 
     t = time.time()
-    log(f"=== setup: student {init} in fp32 (master weights), teacher {TEACHER} in bf16 (frozen)")
+    names = (TEACHER, CODER) if mixed else (TEACHER,)
+    log(f"=== setup: student {init} in fp32 (master weights), teachers {', '.join(names)} in bf16 (frozen)")
     student = AutoModelForCausalLM.from_pretrained(init, dtype=torch.float32).cuda()
     student.gradient_checkpointing_enable()
     student.train()  # HF only checkpoints in training mode
-    teacher = AutoModelForCausalLM.from_pretrained(TEACHER, dtype=torch.bfloat16).cuda().eval()
-    teacher.requires_grad_(False)
+    teachers = {}
+    for name in names:
+        teachers[name] = AutoModelForCausalLM.from_pretrained(name, dtype=torch.bfloat16).cuda().eval()
+        teachers[name].requires_grad_(False)
+    general, coder = teachers[TEACHER], teachers.get(CODER)
+    code_teacher = coder if mode == "mix-routed" else general
     optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=0.0)
     log(f"loaded in {time.time() - t:.0f}s, {torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
 
@@ -57,16 +77,19 @@ def main(out, steps, eval_every, eval_n, lr, init=STUDENT):
     def items(rows):
         return [{"answer": r["answer"].split("####")[-1].strip()} for r in rows]
 
-    eval_msgs, eval_items = chat(test_rows), items(test_rows)
+    def mbpp_chat(rows):
+        return [[{"role": "user", "content": f"{r['text']} Your code should pass this test:\n\n{r['test_list'][0]}\n"
+                  + CODE_SUFFIX}] for r in rows]
 
-    def evaluate(eval_msgs=eval_msgs, eval_items=eval_items):
+    def score(name, msgs, its, grade, teacher, max_tokens):
         # Greedy answers from the current student (vLLM holds its synced weights), graded like E0,
-        # then the exact reverse KL to the teacher on those answers, token-weighted.
-        log(f"eval: greedy answers on {len(eval_msgs)} test questions")
+        # then the exact reverse KL to `teacher` on those answers, token-weighted.
+        log(f"eval {name}: greedy answers on {len(msgs)} test problems")
         t = time.time()
-        outs = llm.chat(eval_msgs, SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS), use_tqdm=False)
+        outs = llm.chat(msgs, SamplingParams(temperature=0.0, max_tokens=max_tokens), use_tqdm=False)
         texts = [o.outputs[0].text for o in outs]
-        acc = sum(grade_gsm8k(it, tx) for it, tx in zip(eval_items, texts)) / len(texts)
+        with ThreadPoolExecutor(16) as pool:  # HumanEval grading runs each program in a subprocess
+            acc = sum(pool.map(grade, its, texts)) / len(texts)
         pairs = [(list(o.prompt_token_ids), list(o.outputs[0].token_ids)) for o in outs if o.outputs[0].token_ids]
         student.eval()
         kl_sum, tokens = 0.0, 0
@@ -78,34 +101,49 @@ def main(out, steps, eval_every, eval_n, lr, init=STUDENT):
                 tokens += n_tok
         student.train()
         lens = [len(c) for _, c in pairs]
-        return {"eval_acc": acc, "eval_kl": kl_sum / tokens, "eval_mean_len": sum(lens) / len(lens),
-                "eval_truncated": sum(o.outputs[0].finish_reason == "length" for o in outs),
-                "t_eval": time.time() - t}
+        return {f"{name}_acc": acc, f"{name}_kl": kl_sum / tokens, f"{name}_mean_len": sum(lens) / len(lens),
+                f"{name}_truncated": sum(o.outputs[0].finish_reason == "length" for o in outs),
+                f"{name}_t": time.time() - t}
+
+    def evaluate(gsm_rows=test_rows):
+        # Code KL is always against the coder, so both mix runs are measured against the same target.
+        m = score("gsm8k", chat(gsm_rows), items(gsm_rows), grade_gsm8k, general, MAX_TOKENS)
+        if mixed:
+            m |= score("humaneval", [[{"role": "user", "content": it["user"]}] for it in humaneval], humaneval,
+                       grade_humaneval, coder, CODE_MAX_TOKENS)
+        return m
 
     def record(m):
         metrics.write(json.dumps(m) + "\n")
         metrics.flush()
-        if "eval_acc" in m:
-            log(f"=== eval @ step {m['step']}: GSM8K acc {m['eval_acc']:.1%}, held-out KL {m['eval_kl']:.4f} "
-                f"nats/token, mean len {m['eval_mean_len']:.0f}, {m['eval_truncated']} truncated, {m['t_eval']:.0f}s")
+        if "gsm8k_acc" in m:
+            for name in ("gsm8k", "humaneval"):
+                if f"{name}_acc" in m:
+                    log(f"=== eval @ step {m['step']}: {name} acc {m[f'{name}_acc']:.1%}, held-out KL "
+                        f"{m[f'{name}_kl']:.4f} nats/token, mean len {m[f'{name}_mean_len']:.0f}, "
+                        f"{m[f'{name}_truncated']} truncated, {m[f'{name}_t']:.0f}s")
         else:
             log(f"step {m['step']:3d}/{steps}  kl {m['kl']:.4f}  grad_norm {m['grad_norm']:.3f}  "
                 f"{m['completions']} answers, mean len {m['mean_len']:.0f}, {m['truncated']} truncated  "
                 f"sample {m['t_sample']:.1f}s train {m['t_train']:.1f}s sync {m['t_sync']:.2f}s  "
                 f"peak GPU (torch) {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
 
-    batches = (chat(train_rows[i * PROMPTS_PER_STEP:(i + 1) * PROMPTS_PER_STEP]) for i in range(steps))
+    def batch(i):
+        groups = [(general, chat(train_rows[i * n_math:(i + 1) * n_math]))]
+        if mixed:
+            n_code = PROMPTS_PER_STEP - n_math
+            groups.append((code_teacher, mbpp_chat([mbpp[(i * n_code + k) % len(mbpp)] for k in range(n_code)])))
+        return groups
+
     log("=== training (step 0 = eval before any update)")
     t = time.time()
-    train(student, teacher, llm, optimizer, batches, evaluate, eval_every, N, MAX_TOKENS, log=record)
+    train(student, llm, optimizer, (batch(i) for i in range(steps)), evaluate, eval_every, N, MAX_TOKENS, log=record)
     log(f"=== done: {steps} steps in {(time.time() - t) / 60:.1f} min; metrics in {out}/metrics.jsonl")
 
-    log(f"=== final eval on the full GSM8K test set ({len(all_test)} questions; E0 student baseline: 74.8%, KL 0.115)")
-    final = evaluate(chat(all_test), items(all_test))
-    metrics.write(json.dumps({"step": steps, "final_full_test": True, **final}) + "\n")
-    metrics.flush()
-    log(f"final: GSM8K acc {final['eval_acc']:.1%}, held-out KL {final['eval_kl']:.4f} nats/token, "
-        f"mean len {final['eval_mean_len']:.0f}, {final['eval_truncated']} truncated, {final['t_eval']:.0f}s")
+    log(f"=== final eval on the full GSM8K test set ({len(all_test)} questions; E0 student baseline: 74.8%, KL 0.115)"
+        + ("; E0 HumanEval: 54.9%" if mixed else ""))
+    final = evaluate(all_test)
+    record({"step": steps, "final_full_test": True, **final})
 
     t = time.time()
     log(f"=== saving the student in bf16 to {out}/student")
@@ -115,4 +153,10 @@ def main(out, steps, eval_every, eval_n, lr, init=STUDENT):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]), float(sys.argv[5]), *sys.argv[6:])
+    ap = argparse.ArgumentParser()
+    for a, typ in (("out", str), ("steps", int), ("eval_every", int), ("eval_n", int), ("lr", float)):
+        ap.add_argument(a, type=typ)
+    ap.add_argument("--init", default=STUDENT)
+    ap.add_argument("--mode", choices=MODES, default="math")
+    a = ap.parse_args()
+    main(a.out, a.steps, a.eval_every, a.eval_n, a.lr, a.init, a.mode)

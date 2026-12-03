@@ -43,23 +43,28 @@ def sft_loss(student, prompt_ids: list[list[int]], completion_ids: list[list[int
 
 def train_step(student, teacher, optimizer, prompt_ids, completion_ids, micro_batch=16, max_grad_norm=1.0) -> dict:
     """one optimizer step over the whole batch; returns {"kl": ..., "grad_norm": ..., "tokens": ...}.
-    teacher=None trains on the completions themselves (SFT) and reports "ce" instead of "kl"."""
+    teacher is one model, a list with one teacher per sequence (domain routing), or None for SFT on the
+    completions themselves (then it reports "ce" instead of "kl")."""
+    teachers = teacher if isinstance(teacher, list) else [teacher] * len(prompt_ids)
     optimizer.zero_grad(set_to_none=True)
     n_total = sum(len(c) for c in completion_ids)
     kl_sum = 0.0
-    for i in range(0, len(prompt_ids), micro_batch):
-        p = prompt_ids[i:i + micro_batch]
-        c = completion_ids[i:i + micro_batch]
-        n_mb = sum(len(x) for x in c)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            kl = kl_loss(student, teacher, p, c) if teacher is not None else sft_loss(student, p, c)
-        loss = kl * (n_mb / n_total)
-        loss.backward()
-        kl_sum += loss.item()
+    # kl_loss scores a micro-batch against one teacher, so micro-batches never mix teachers
+    for t in dict.fromkeys(teachers):
+        idx = [i for i, x in enumerate(teachers) if x is t]
+        for j in range(0, len(idx), micro_batch):
+            p = [prompt_ids[i] for i in idx[j:j + micro_batch]]
+            c = [completion_ids[i] for i in idx[j:j + micro_batch]]
+            n_mb = sum(len(x) for x in c)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                kl = kl_loss(student, t, p, c) if t is not None else sft_loss(student, p, c)
+            loss = kl * (n_mb / n_total)
+            loss.backward()
+            kl_sum += loss.item()
 
     grad_norm = torch.nn.utils.clip_grad_norm_(student.parameters(), max_grad_norm)
     optimizer.step()
-    return {"kl" if teacher is not None else "ce": kl_sum, "grad_norm": grad_norm.item(), "tokens": n_total}
+    return {"kl" if teachers[0] is not None else "ce": kl_sum, "grad_norm": grad_norm.item(), "tokens": n_total}
 
 
 def sample(llm, messages, n=4, max_tokens=1024):
@@ -85,14 +90,20 @@ def sync_weights(student, llm):
     llm.reset_prefix_cache()  # cached KV was computed by the old weights
 
 
-def train(student, teacher, llm, optimizer, batches, evaluate, eval_every=20, n=4, max_tokens=1024, log=print):
-    """the on-policy loop: sample from the current student, train on it, sync, repeat; evaluate every eval_every steps"""
+def train(student, llm, optimizer, batches, evaluate, eval_every=20, n=4, max_tokens=1024, log=print):
+    """the on-policy loop: sample from the current student, train on it, sync, repeat; evaluate every eval_every steps.
+    each batch is a list of (teacher, messages) groups: every completion is scored by its group's teacher."""
     log({"step": 0, **evaluate()})
-    for step, messages in enumerate(batches, 1):
+    for step, groups in enumerate(batches, 1):
         t0 = time.time()
-        prompt_ids, completion_ids, _ = sample(llm, messages, n, max_tokens)
+        prompt_ids, completion_ids, teachers = [], [], []
+        for teacher, messages in groups:
+            p, c, _ = sample(llm, messages, n, max_tokens)
+            prompt_ids += p
+            completion_ids += c
+            teachers += [teacher] * len(c)
         t1 = time.time()
-        out = train_step(student, teacher, optimizer, prompt_ids, completion_ids)
+        out = train_step(student, teachers, optimizer, prompt_ids, completion_ids)
         t2 = time.time()
         sync_weights(student, llm)
         t3 = time.time()

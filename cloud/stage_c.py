@@ -39,10 +39,11 @@ def checks(what: str):
 
 
 @app.function(gpu="H100", timeout=3 * 60 * 60, volumes={"/cache": hf_cache, "/runs": runs})
-def train(steps: int, eval_every: int, eval_n: int, lr: float, warmstart: bool):
+def train(steps: int, eval_every: int, eval_n: int, lr: float, warmstart: bool, mode: str):
     log("container started; GPU:")
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
-    out = f"/runs/stage_c/{time.strftime('%Y%m%d-%H%M%S')}-{'warm-' if warmstart else ''}{steps}steps-lr{lr:g}"
+    out = (f"/runs/stage_c/{time.strftime('%Y%m%d-%H%M%S')}-{'warm-' if warmstart else ''}"
+           f"{'' if mode == 'math' else mode + '-'}{steps}steps-lr{lr:g}")
     env = {**os.environ, "PYTHONPATH": "/glint", "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
     log(f"output {out} on the glint-runs volume")
 
@@ -59,17 +60,20 @@ def train(steps: int, eval_every: int, eval_n: int, lr: float, warmstart: bool):
     if warmstart:
         run("warm-start 1/2: teacher answers unused GSM8K train questions", "/glint/stage_c_warmstart.py", "gen", out)
         run("warm-start 2/2: SFT the student on the correct ones", "/glint/stage_c_warmstart.py", "sft", out)
-        init = [f"{out}/warm"]
+        init = ["--init", f"{out}/warm"]
     run("on-policy training (cloud/stage_c_train.py)", "/glint/stage_c_train.py",
-        out, str(steps), str(eval_every), str(eval_n), str(lr), *init)
+        out, str(steps), str(eval_every), str(eval_n), str(lr), "--mode", mode, *init)
 
 
 @app.local_entrypoint()
 def main(what: str = "overfit", steps: int = 5, eval_every: int = 5, eval_n: int = 50, lr: float = 2e-6,
-         warmstart: bool = False):
-    log(f"launching Stage C '{what}' on a Modal H100 (image build first if anything changed)")
+         warmstart: bool = False, mode: str = "math"):
+    log(f"launching Stage C '{what}' on Modal (image build first if anything changed)")
     if what == "train":
-        train.remote(steps, eval_every, eval_n, lr, warmstart)
+        # Two 7B teachers + training + vLLM is ~91 GiB: the mix modes need an H200 (141 GB).
+        gpu = "H100" if mode == "math" else "H200"
+        log(f"mode {mode} on an {gpu}")
+        train.with_options(gpu=gpu).remote(steps, eval_every, eval_n, lr, warmstart, mode)
     else:
         checks.remote(what)
     log("done")
