@@ -81,6 +81,8 @@ def main(out, steps, eval_every, eval_n, lr, init, mode):
         return [[{"role": "user", "content": f"{r['text']} Your code should pass this test:\n\n{r['test_list'][0]}\n"
                   + CODE_SUFFIX}] for r in rows]
 
+    n_evals = {"gsm8k": 0, "humaneval": 0}
+
     def score(name, msgs, its, grade, teacher, max_tokens):
         # Greedy answers from the current student (vLLM holds its synced weights), graded like E0,
         # then the exact reverse KL to `teacher` on those answers, token-weighted.
@@ -88,6 +90,10 @@ def main(out, steps, eval_every, eval_n, lr, init, mode):
         t = time.time()
         outs = llm.chat(msgs, SamplingParams(temperature=0.0, max_tokens=max_tokens), use_tqdm=False)
         texts = [o.outputs[0].text for o in outs]
+        # keep the answers so a number that moves can be explained by reading them; one line per eval
+        with open(Path(out) / f"answers_{name}.jsonl", "a") as f:
+            f.write(json.dumps({"eval": n_evals[name], "texts": texts}) + "\n")
+        n_evals[name] += 1
         with ThreadPoolExecutor(16) as pool:  # HumanEval grading runs each program in a subprocess
             acc = sum(pool.map(grade, its, texts)) / len(texts)
         pairs = [(list(o.prompt_token_ids), list(o.outputs[0].token_ids)) for o in outs if o.outputs[0].token_ids]
