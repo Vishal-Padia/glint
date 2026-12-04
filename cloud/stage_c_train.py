@@ -45,17 +45,31 @@ def mbpp_stub(r):
     return f"{imports}{chr(10) if imports else ''}def {name}({args}):\n    \"\"\" {doc}\n    \"\"\"\n"
 
 
-def main(out, steps, eval_every, eval_n, lr, init, mode):
+def main(out, steps, eval_every, eval_n, lr, init, mode, prompts):
     Path(out).mkdir(parents=True, exist_ok=True)
     metrics = open(Path(out) / "metrics.jsonl", "a")
     mixed = mode != "math"
-    log(f"output: {out}; mode {mode}, {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
+    log(f"output: {out}; mode {mode}, {prompts} prompts, {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
         f"eval every {eval_every} steps on {eval_n} GSM8K test questions{' + all of HumanEval' if mixed else ''}")
 
     log("=== setup: GSM8K train (shuffled, seed 0) and test" + (", MBPP (all splits, shuffled), HumanEval" if mixed else ""))
-    train_rows = list(load_dataset("openai/gsm8k", "main", split="train"))
-    random.Random(0).shuffle(train_rows)
     all_test = list(load_dataset("openai/gsm8k", "main", split="test"))
+    if prompts == "gsm8k":
+        train_rows = list(load_dataset("openai/gsm8k", "main", split="train"))
+    else:
+        # MetaMathQA's GSM_Rephrased: rewrites of GSM8K *train* questions, so many more distinct prompts in
+        # the same style. On-policy distillation needs no reference answers, only prompts.
+        meta = load_dataset("meta-math/MetaMathQA", split="train").filter(lambda r: r["type"] == "GSM_Rephrased")
+        train_rows = [{"question": q} for q in dict.fromkeys(meta["query"])]
+        # the leak check only means something if originals match GSM8K text at all: count train matches too
+        test_qs = {r["question"].strip() for r in all_test}
+        train_qs = {r["question"].strip() for r in load_dataset("openai/gsm8k", "main", split="train")}
+        origs = [q.strip() for q in meta["original_question"]]
+        leaks, from_train = sum(q in test_qs for q in origs), sum(q in train_qs for q in origs)
+        log(f"MetaMathQA GSM_Rephrased: {len(meta)} rows, {len(train_rows)} distinct questions; originals: "
+            f"{from_train} match a GSM8K train question, {leaks} a test question (must be 0)")
+        assert leaks == 0
+    random.Random(0).shuffle(train_rows)
     test_rows = all_test[:eval_n]
     n_math = PROMPTS_PER_STEP // 2 if mixed else PROMPTS_PER_STEP
     assert steps * n_math <= len(train_rows), f"{steps * n_math} prompts needed, GSM8K train has {len(train_rows)}"
@@ -69,7 +83,7 @@ def main(out, steps, eval_every, eval_n, lr, init, mode):
         humaneval = load_tasks(0)["humaneval"]
         log(f"{len(mbpp)} MBPP problems, cycled: {steps * (PROMPTS_PER_STEP - n_math) / len(mbpp):.1f} passes; "
             f"{len(humaneval)} HumanEval problems")
-    log(f"{len(train_rows)} GSM8K train questions ({steps * n_math} used), {len(test_rows)} test questions")
+    log(f"{len(train_rows)} {prompts} train questions ({steps * n_math} used), {len(test_rows)} test questions")
 
     t = time.time()
     util = VLLM_GIB / (torch.cuda.mem_get_info()[1] / 2**30)
@@ -185,5 +199,6 @@ if __name__ == "__main__":
         ap.add_argument(a, type=typ)
     ap.add_argument("--init", default=STUDENT)
     ap.add_argument("--mode", choices=MODES, default="math")
+    ap.add_argument("--prompts", choices=("gsm8k", "metamath"), default="gsm8k")
     a = ap.parse_args()
-    main(a.out, a.steps, a.eval_every, a.eval_n, a.lr, a.init, a.mode)
+    main(a.out, a.steps, a.eval_every, a.eval_n, a.lr, a.init, a.mode, a.prompts)
