@@ -1,6 +1,7 @@
 import argparse
 import json
 import random
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,7 +16,7 @@ from glint.distill import kl_loss, train
 
 STUDENT, TEACHER, CODER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-Coder-7B-Instruct"
 SUFFIX = "\nPlease reason step by step, and put your final answer within \\boxed{}."
-CODE_SUFFIX = "\nReturn the whole function in one ```python code block."
+CODE_PREFIX = "Complete the following Python function. Return the whole function in one ```python code block.\n\n"
 PROMPTS_PER_STEP, N, MAX_TOKENS, CODE_MAX_TOKENS = 32, 4, 1024, 768
 VLLM_GIB = 28  # the student's vLLM engine: weights + KV cache, the same on an H100 or an H200
 # math: GSM8K only, general teacher (the earlier runs). The mix modes split each step between GSM8K and MBPP;
@@ -25,6 +26,23 @@ MODES = ("math", "mix-general", "mix-routed")
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S', time.gmtime())} UTC] {msg}", flush=True)
+
+
+def mbpp_stub(r):
+    """an MBPP problem in HumanEval's shape: the reference code's imports, the tested function's signature,
+    and the task (plus the first test as a >>> example) as its docstring. None if no signature is found."""
+    code, test = r["code"].replace("\r\n", "\n"), r["test_list"][0]
+    defs = re.findall(r"^def (\w+)\s*\(([^)]*)\)\s*:", code, re.M)
+    tested = [d for d in defs if re.search(rf"\b{d[0]}\s*\(", test)]
+    if not tested:
+        return None
+    name, args = tested[0]
+    imports = "".join(l + "\n" for l in code.splitlines() if re.match(r"(import |from \S+ import )", l))
+    doc = r["text"].strip()
+    m = re.fullmatch(rf"assert ({name}\(.*\)) == (.+)", test.strip())
+    if m:
+        doc += f"\n    >>> {m[1]}\n    {m[2]}"
+    return f"{imports}{chr(10) if imports else ''}def {name}({args}):\n    \"\"\" {doc}\n    \"\"\"\n"
 
 
 def main(out, steps, eval_every, eval_n, lr, init, mode):
@@ -44,6 +62,9 @@ def main(out, steps, eval_every, eval_n, lr, init, mode):
     if mixed:
         mbpp = [r for split in ("train", "validation", "test", "prompt")
                 for r in load_dataset("google-research-datasets/mbpp", "full", split=split)]
+        stubs = [mbpp_stub(r) for r in mbpp]
+        mbpp = [st for st in stubs if st]
+        log(f"MBPP as HumanEval-style stubs: {len(mbpp)}/{len(stubs)} have a signature; example prompt:\n{mbpp[0]}")
         random.Random(0).shuffle(mbpp)
         humaneval = load_tasks(0)["humaneval"]
         log(f"{len(mbpp)} MBPP problems, cycled: {steps * (PROMPTS_PER_STEP - n_math) / len(mbpp):.1f} passes; "
@@ -77,9 +98,8 @@ def main(out, steps, eval_every, eval_n, lr, init, mode):
     def items(rows):
         return [{"answer": r["answer"].split("####")[-1].strip()} for r in rows]
 
-    def mbpp_chat(rows):
-        return [[{"role": "user", "content": f"{r['text']} Your code should pass this test:\n\n{r['test_list'][0]}\n"
-                  + CODE_SUFFIX}] for r in rows]
+    def mbpp_chat(stubs):  # the same instruction E0 gives for HumanEval
+        return [[{"role": "user", "content": CODE_PREFIX + st}] for st in stubs]
 
     n_evals = {"gsm8k": 0, "humaneval": 0}
 
@@ -98,16 +118,17 @@ def main(out, steps, eval_every, eval_n, lr, init, mode):
             acc = sum(pool.map(grade, its, texts)) / len(texts)
         pairs = [(list(o.prompt_token_ids), list(o.outputs[0].token_ids)) for o in outs if o.outputs[0].token_ids]
         student.eval()
-        kl_sum, tokens = 0.0, 0
+        kl_sum, seq_kls = 0.0, []  # per answer too: the token-weighted KL moves when the mix of tokens changes
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
             for i in range(0, len(pairs), 16):
                 p, c = zip(*pairs[i:i + 16])
-                n_tok = sum(map(len, c))
-                kl_sum += kl_loss(student, teacher, list(p), list(c)).item() * n_tok
-                tokens += n_tok
+                k = kl_loss(student, teacher, list(p), list(c), per_token=True).float()
+                seq_kls += [x.mean().item() for x in k.split([len(x) for x in c])]
+                kl_sum += k.sum().item()
         student.train()
         lens = [len(c) for _, c in pairs]
-        return {f"{name}_acc": acc, f"{name}_kl": kl_sum / tokens, f"{name}_mean_len": sum(lens) / len(lens),
+        return {f"{name}_acc": acc, f"{name}_kl": kl_sum / sum(lens), f"{name}_kl_seq": sum(seq_kls) / len(seq_kls),
+                f"{name}_mean_len": sum(lens) / len(lens),
                 f"{name}_truncated": sum(o.outputs[0].finish_reason == "length" for o in outs),
                 f"{name}_t": time.time() - t}
 
@@ -126,7 +147,7 @@ def main(out, steps, eval_every, eval_n, lr, init, mode):
             for name in ("gsm8k", "humaneval"):
                 if f"{name}_acc" in m:
                     log(f"=== eval @ step {m['step']}: {name} acc {m[f'{name}_acc']:.1%}, held-out KL "
-                        f"{m[f'{name}_kl']:.4f} nats/token, mean len {m[f'{name}_mean_len']:.0f}, "
+                        f"{m[f'{name}_kl']:.4f} nats/token ({m[f'{name}_kl_seq']:.4f} per answer), mean len {m[f'{name}_mean_len']:.0f}, "
                         f"{m[f'{name}_truncated']} truncated, {m[f'{name}_t']:.0f}s")
         else:
             log(f"step {m['step']:3d}/{steps}  kl {m['kl']:.4f}  grad_norm {m['grad_norm']:.3f}  "

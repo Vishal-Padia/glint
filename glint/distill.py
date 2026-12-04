@@ -21,8 +21,9 @@ def _pack(student, prompt_ids, completion_ids):
     return ids, attn, keep
 
 
-def kl_loss(student, teacher, prompt_ids: list[list[int]], completion_ids: list[list[int]]) -> torch.Tensor:
-    """mean per-token reverse KL over all completion tokens in the batch"""
+def kl_loss(student, teacher, prompt_ids: list[list[int]], completion_ids: list[list[int]], per_token=False) -> torch.Tensor:
+    """mean per-token reverse KL over all completion tokens in the batch (per_token: the unreduced
+    values, sequence after sequence)"""
     ids, attn, keep = _pack(student, prompt_ids, completion_ids)
     with torch.no_grad():
         h_t = teacher.model(ids, attention_mask=attn).last_hidden_state[keep]
@@ -31,7 +32,8 @@ def kl_loss(student, teacher, prompt_ids: list[list[int]], completion_ids: list[
     W_s = student.lm_head.weight.bfloat16()
     W_t = teacher.lm_head.weight
 
-    return reverse_kl_fused(h_s, W_s, h_t, W_t).mean()
+    k = reverse_kl_fused(h_s, W_s, h_t, W_t)
+    return k if per_token else k.mean()
 
 def sft_loss(student, prompt_ids: list[list[int]], completion_ids: list[list[int]]) -> torch.Tensor:
     """mean cross-entropy of the given completion tokens under the student (teacher forcing, no teacher model)"""

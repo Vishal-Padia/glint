@@ -1,3 +1,4 @@
+import argparse
 import os
 import subprocess
 import time
@@ -66,14 +67,40 @@ def train(steps: int, eval_every: int, eval_n: int, lr: float, warmstart: bool, 
 
 
 @app.local_entrypoint()
-def main(what: str = "overfit", steps: int = 5, eval_every: int = 5, eval_n: int = 50, lr: float = 2e-6,
-         warmstart: bool = False, mode: str = "math"):
-    log(f"launching Stage C '{what}' on Modal (image build first if anything changed)")
-    if what == "train":
-        # Two 7B teachers + training + vLLM is ~91 GiB: the mix modes need an H200 (141 GB).
-        gpu = "H100" if mode == "math" else "H200"
-        log(f"mode {mode} on an {gpu}")
-        train.with_options(gpu=gpu).remote(steps, eval_every, eval_n, lr, warmstart, mode)
-    else:
-        checks.remote(what)
+def main(what: str = "overfit"):
+    log(f"launching Stage C check '{what}' on Modal (image build first if anything changed)")
+    checks.remote(what)
     log("done")
+
+
+if __name__ == "__main__":
+    # Training runs from a deployed app: a `modal run` client that goes away (laptop asleep, a killed
+    # process) gets its run cancelled even with --detach. Here nothing local has to stay up.
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=("math", "mix-general", "mix-routed"), default="math")
+    ap.add_argument("--steps", type=int, default=200)
+    ap.add_argument("--eval-every", type=int, default=20)
+    ap.add_argument("--eval-n", type=int, default=200)
+    ap.add_argument("--lr", type=float, default=5e-6)
+    ap.add_argument("--warmstart", action="store_true")
+    ap.add_argument("--wait-log", help="block until the run ends, then write its full log here")
+    a = ap.parse_args()
+    log(f"deploying {app.name} (image build first if anything changed)")
+    with modal.enable_output():
+        app.deploy()
+    # Two 7B teachers + training + vLLM is ~91 GiB: the mix modes need an H200 (141 GB).
+    gpu = "H100" if a.mode == "math" else "H200"
+    fc = modal.Function.from_name(app.name, "train").with_options(gpu=gpu).spawn(
+        a.steps, a.eval_every, a.eval_n, a.lr, a.warmstart, a.mode)
+    log(f"spawned {fc.object_id}: mode {a.mode} on an {gpu}. Live log (Ctrl-C to stop watching, the run keeps going):")
+    log(f"  modal app logs {app.name} --function-call {fc.object_id} -f")
+    if a.wait_log:
+        try:
+            fc.get()
+            log("run finished")
+        except Exception as e:
+            log(f"run failed: {e!r}")
+        with open(a.wait_log, "w") as f:
+            subprocess.run(["modal", "app", "logs", app.name, "--function-call", fc.object_id, "--tail", "20000"],
+                           stdout=f, stderr=subprocess.STDOUT)
+        log(f"full log in {a.wait_log}")
