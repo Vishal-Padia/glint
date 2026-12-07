@@ -40,11 +40,12 @@ def checks(what: str):
 
 
 @app.function(gpu="H100", timeout=5 * 60 * 60, volumes={"/cache": hf_cache, "/runs": runs})
-def train(steps: int, eval_every: int, eval_n: int, lr: float, warmstart: bool, mode: str, prompts: str = "gsm8k"):
+def train(steps: int, eval_every: int, eval_n: int, lr: float, warmstart: bool, mode: str, prompts: str = "gsm8k",
+          loss: str = "exact"):
     log("container started; GPU:")
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=True)
     out = (f"/runs/stage_c/{time.strftime('%Y%m%d-%H%M%S')}-{'warm-' if warmstart else ''}"
-           f"{'' if mode == 'math' else mode + '-'}{'' if prompts == 'gsm8k' else prompts + '-'}{steps}steps-lr{lr:g}")
+           f"{'' if mode == 'math' else mode + '-'}{'' if prompts == 'gsm8k' else prompts + '-'}{'' if loss == 'exact' else loss + '-'}{steps}steps-lr{lr:g}")
     env = {**os.environ, "PYTHONPATH": "/glint", "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
     log(f"output {out} on the glint-runs volume")
 
@@ -63,7 +64,7 @@ def train(steps: int, eval_every: int, eval_n: int, lr: float, warmstart: bool, 
         run("warm-start 2/2: SFT the student on the correct ones", "/glint/stage_c_warmstart.py", "sft", out)
         init = ["--init", f"{out}/warm"]
     run("on-policy training (cloud/stage_c_train.py)", "/glint/stage_c_train.py",
-        out, str(steps), str(eval_every), str(eval_n), str(lr), "--mode", mode, "--prompts", prompts, *init)
+        out, str(steps), str(eval_every), str(eval_n), str(lr), "--mode", mode, "--prompts", prompts, "--loss", loss, *init)
 
 
 @app.local_entrypoint()
@@ -84,6 +85,7 @@ if __name__ == "__main__":
     ap.add_argument("--lr", type=float, default=5e-6)
     ap.add_argument("--warmstart", action="store_true")
     ap.add_argument("--prompts", choices=("gsm8k", "metamath"), default="gsm8k")
+    ap.add_argument("--loss", choices=("exact", "sampled"), default="exact")
     ap.add_argument("--wait-log", help="block until the run ends, then write its full log here")
     a = ap.parse_args()
     log(f"deploying {app.name} (image build first if anything changed)")
@@ -92,7 +94,7 @@ if __name__ == "__main__":
     # Two 7B teachers + training + vLLM is ~91 GiB: the mix modes need an H200 (141 GB).
     gpu = "H100" if a.mode == "math" else "H200"
     fc = modal.Function.from_name(app.name, "train").with_options(gpu=gpu).spawn(
-        a.steps, a.eval_every, a.eval_n, a.lr, a.warmstart, a.mode, a.prompts)
+        a.steps, a.eval_every, a.eval_n, a.lr, a.warmstart, a.mode, a.prompts, a.loss)
     log(f"spawned {fc.object_id}: mode {a.mode} on an {gpu}. Live log (Ctrl-C to stop watching, the run keeps going):")
     log(f"  modal app logs {app.name} --function-call {fc.object_id} -f")
     if a.wait_log:

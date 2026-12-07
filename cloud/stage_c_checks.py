@@ -5,7 +5,7 @@ import time
 import torch
 from transformers import AutoModelForCausalLM
 
-from glint.distill import kl_loss, sample, sync_weights, train_step
+from glint.distill import kl_loss, sample, sampled_kl_loss, sync_weights, train_step
 
 STUDENT, TEACHER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct"
 N = 32
@@ -227,5 +227,61 @@ def sync(rollouts, n_seqs=4, noise=0.5):
     log("SYNC OK")
 
 
+def sampled(rollouts, n_questions=64, micro_batch=16):
+    """sampled_kl_loss against kl_loss on the same fresh student samples: the KL estimate should match
+    the exact KL on average, and the two gradients should point the same way (their cosine measures how
+    much noise sampling one token per position adds)."""
+    from datasets import load_dataset
+    from vllm import LLM
+
+    t = time.time()
+    log(f"=== setup: vLLM engine for {STUDENT}, student in fp32, teacher {TEACHER} in bf16")
+    llm = LLM(STUDENT, dtype="bfloat16", max_model_len=4096, gpu_memory_utilization=0.35, seed=0)
+    student = AutoModelForCausalLM.from_pretrained(STUDENT, dtype=torch.float32).cuda()
+    student.gradient_checkpointing_enable()
+    student.train()  # HF only checkpoints in training mode
+    teacher = AutoModelForCausalLM.from_pretrained(TEACHER, dtype=torch.bfloat16).cuda().eval()
+    teacher.requires_grad_(False)
+    log(f"loaded in {time.time() - t:.0f}s, {torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
+
+    gsm = load_dataset("openai/gsm8k", "main", split="train").select(range(n_questions))
+    messages = [[{"role": "user", "content": r["question"] + "\nPlease reason step by step, "
+                  "and put your final answer within \\boxed{}."}] for r in gsm]
+    prompts, completions, _ = sample(llm, messages, n=4, max_tokens=1024)
+    n_tok = sum(map(len, completions))
+    log(f"sampled {len(completions)} answers from the student at temperature 1, {n_tok} tokens")
+
+    def run(fn):  # token-weighted loss and gradient over the batch, like train_step without the optimizer
+        student.zero_grad(set_to_none=True)
+        torch.cuda.reset_peak_memory_stats()
+        total = 0.0
+        for i in range(0, len(prompts), micro_batch):
+            p, c = prompts[i:i + micro_batch], completions[i:i + micro_batch]
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                loss = fn(student, teacher, p, c) * (sum(map(len, c)) / n_tok)
+            loss.backward()
+            total += loss.item()
+        log(f"{fn.__name__}: value {total:.5f} nats/token, "
+            f"peak GPU (torch) {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
+        return total, [q.grad.detach().cpu() for q in student.parameters()]
+
+    log("=== check 1/2: value: the sampled estimate vs the exact KL on the same tokens")
+    exact, g_exact = run(kl_loss)
+    est, g_est = run(sampled_kl_loss)
+    rel = abs(est - exact) / exact
+    log(f"check 1: exact {exact:.5f}, sampled estimate {est:.5f}, rel diff {rel:.1%}")
+
+    log("=== check 2/2: gradients: cosine between the exact and the sampled-token gradient")
+    dot = sum((a * b).sum().item() for a, b in zip(g_exact, g_est))
+    n_e = sum((a * a).sum().item() for a in g_exact) ** 0.5
+    n_s = sum((b * b).sum().item() for b in g_est) ** 0.5
+    cos = dot / (n_e * n_s)
+    log(f"check 2: |g_exact| {n_e:.3f}, |g_sampled| {n_s:.3f}, cosine {cos:.3f}")
+
+    log("=== verdict")
+    assert rel < 0.15 and cos > 0, "sampled_kl_loss checks failed"
+    log("SAMPLED OK")
+
+
 if __name__ == "__main__":
-    {"overfit": overfit, "sync": sync}.get(sys.argv[1], main)(sys.argv[2])
+    {"overfit": overfit, "sync": sync, "sampled": sampled}.get(sys.argv[1], main)(sys.argv[2])

@@ -35,6 +35,27 @@ def kl_loss(student, teacher, prompt_ids: list[list[int]], completion_ids: list[
     k = reverse_kl_fused(h_s, W_s, h_t, W_t)
     return k if per_token else k.mean()
 
+def sampled_kl_loss(student, teacher, prompt_ids: list[list[int]], completion_ids: list[list[int]]) -> torch.Tensor:
+    """the sampled-token estimate of the same reverse KL (prime-rl's opd): only the token the student wrote
+    at each position is scored. Its value is the estimated KL per token; its gradient is the policy gradient
+    with per-token reward log q(y) - log p(y)."""
+    ids, attn, keep = _pack(student, prompt_ids, completion_ids)
+    y = ids[:, 1:][keep[:, :-1]]  # the sampled tokens, one per kept position (as in sft_loss)
+    V = 151_665  # real tokens only, like the kernel: the heads' padding rows would take probability mass
+
+    def logprob(model, h):  # log-probability of y: needs the full logits for the softmax's normaliser
+        logits = torch.nn.functional.linear(h, model.lm_head.weight[:V]).float()
+        return -torch.nn.functional.cross_entropy(logits, y, reduction="none")
+
+    with torch.no_grad():
+        log_q = logprob(teacher, teacher.model(ids, attention_mask=attn).last_hidden_state[keep])
+    log_p = logprob(student, student.model(ids, attention_mask=attn).last_hidden_state[keep])
+    d = (log_p - log_q).detach()  # minus the per-token reward
+    # value: mean(d), the KL estimate; gradient: mean(d * grad log_p), because (log_p - log_p.detach()) is 0
+    # but its gradient is grad log_p
+    return (d * (log_p - log_p.detach()) + d).mean()
+
+
 def sft_loss(student, prompt_ids: list[list[int]], completion_ids: list[list[int]]) -> torch.Tensor:
     """mean cross-entropy of the given completion tokens under the student (teacher forcing, no teacher model)"""
     ids, attn, keep = _pack(student, prompt_ids, completion_ids)
@@ -43,10 +64,12 @@ def sft_loss(student, prompt_ids: list[list[int]], completion_ids: list[list[int
     targets = ids[:, 1:][keep[:, :-1]]
     return torch.nn.functional.cross_entropy(student.lm_head(h).float(), targets)
 
-def train_step(student, teacher, optimizer, prompt_ids, completion_ids, micro_batch=16, max_grad_norm=1.0) -> dict:
+def train_step(student, teacher, optimizer, prompt_ids, completion_ids, micro_batch=16, max_grad_norm=1.0,
+               kl_fn=kl_loss) -> dict:
     """one optimizer step over the whole batch; returns {"kl": ..., "grad_norm": ..., "tokens": ...}.
     teacher is one model, a list with one teacher per sequence (domain routing), or None for SFT on the
-    completions themselves (then it reports "ce" instead of "kl")."""
+    completions themselves (then it reports "ce" instead of "kl").
+    kl_fn is kl_loss (exact, full vocabulary) or sampled_kl_loss (sampled token)."""
     teachers = teacher if isinstance(teacher, list) else [teacher] * len(prompt_ids)
     optimizer.zero_grad(set_to_none=True)
     n_total = sum(len(c) for c in completion_ids)
@@ -59,7 +82,7 @@ def train_step(student, teacher, optimizer, prompt_ids, completion_ids, micro_ba
             c = [completion_ids[i] for i in idx[j:j + micro_batch]]
             n_mb = sum(len(x) for x in c)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                kl = kl_loss(student, t, p, c) if t is not None else sft_loss(student, p, c)
+                kl = kl_fn(student, t, p, c) if t is not None else sft_loss(student, p, c)
             loss = kl * (n_mb / n_total)
             loss.backward()
             kl_sum += loss.item()
@@ -92,7 +115,8 @@ def sync_weights(student, llm):
     llm.reset_prefix_cache()  # cached KV was computed by the old weights
 
 
-def train(student, llm, optimizer, batches, evaluate, eval_every=20, n=4, max_tokens=1024, log=print):
+def train(student, llm, optimizer, batches, evaluate, eval_every=20, n=4, max_tokens=1024, log=print, kl_fn=kl_loss,
+          micro_batch=16):
     """the on-policy loop: sample from the current student, train on it, sync, repeat; evaluate every eval_every steps.
     each batch is a list of (teacher, messages) groups: every completion is scored by its group's teacher."""
     log({"step": 0, **evaluate()})
@@ -105,7 +129,7 @@ def train(student, llm, optimizer, batches, evaluate, eval_every=20, n=4, max_to
             completion_ids += c
             teachers += [teacher] * len(c)
         t1 = time.time()
-        out = train_step(student, teachers, optimizer, prompt_ids, completion_ids)
+        out = train_step(student, teachers, optimizer, prompt_ids, completion_ids, micro_batch, kl_fn=kl_fn)
         t2 = time.time()
         sync_weights(student, llm)
         t3 = time.time()

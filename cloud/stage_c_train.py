@@ -12,7 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from vllm import LLM, SamplingParams
 
 from e0_worker import grade_gsm8k, grade_humaneval, load_tasks
-from glint.distill import kl_loss, train
+from glint.distill import kl_loss, sampled_kl_loss, train
 
 STUDENT, TEACHER, CODER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-Coder-7B-Instruct"
 SUFFIX = "\nPlease reason step by step, and put your final answer within \\boxed{}."
@@ -45,11 +45,11 @@ def mbpp_stub(r):
     return f"{imports}{chr(10) if imports else ''}def {name}({args}):\n    \"\"\" {doc}\n    \"\"\"\n"
 
 
-def main(out, steps, eval_every, eval_n, lr, init, mode, prompts):
+def main(out, steps, eval_every, eval_n, lr, init, mode, prompts, loss):
     Path(out).mkdir(parents=True, exist_ok=True)
     metrics = open(Path(out) / "metrics.jsonl", "a")
     mixed = mode != "math"
-    log(f"output: {out}; mode {mode}, {prompts} prompts, {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
+    log(f"output: {out}; mode {mode}, {loss} KL loss, {prompts} prompts, {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
         f"eval every {eval_every} steps on {eval_n} GSM8K test questions{' + all of HumanEval' if mixed else ''}")
 
     log("=== setup: GSM8K train (shuffled, seed 0) and test" + (", MBPP (all splits, shuffled), HumanEval" if mixed else ""))
@@ -178,7 +178,9 @@ def main(out, steps, eval_every, eval_n, lr, init, mode, prompts):
 
     log("=== training (step 0 = eval before any update)")
     t = time.time()
-    train(student, llm, optimizer, (batch(i) for i in range(steps)), evaluate, eval_every, N, MAX_TOKENS, log=record)
+    train(student, llm, optimizer, (batch(i) for i in range(steps)), evaluate, eval_every, N, MAX_TOKENS, log=record,
+          kl_fn=kl_loss if loss == "exact" else sampled_kl_loss,  # the eval KL is always the exact one
+          micro_batch=16 if loss == "exact" else 4)  # sampled builds full fp32 logits: 8 ran out of memory at step 125-160
     log(f"=== done: {steps} steps in {(time.time() - t) / 60:.1f} min; metrics in {out}/metrics.jsonl")
 
     log(f"=== final eval on the full GSM8K test set ({len(all_test)} questions; E0 student baseline: 74.8%, KL 0.115)"
@@ -200,5 +202,6 @@ if __name__ == "__main__":
     ap.add_argument("--init", default=STUDENT)
     ap.add_argument("--mode", choices=MODES, default="math")
     ap.add_argument("--prompts", choices=("gsm8k", "metamath"), default="gsm8k")
+    ap.add_argument("--loss", choices=("exact", "sampled"), default="exact")
     a = ap.parse_args()
-    main(a.out, a.steps, a.eval_every, a.eval_n, a.lr, a.init, a.mode, a.prompts)
+    main(a.out, a.steps, a.eval_every, a.eval_n, a.lr, a.init, a.mode, a.prompts, a.loss)
