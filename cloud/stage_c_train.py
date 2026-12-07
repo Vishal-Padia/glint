@@ -12,6 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from vllm import LLM, SamplingParams
 
 from e0_worker import grade_gsm8k, grade_humaneval, load_tasks
+from quant_gap_worker import fp8, nvfp4, quantize_linears
 from glint.distill import kl_loss, sampled_kl_loss, train
 
 STUDENT, TEACHER, CODER = "Qwen/Qwen2.5-1.5B-Instruct", "Qwen/Qwen2.5-7B-Instruct", "Qwen/Qwen2.5-Coder-7B-Instruct"
@@ -45,11 +46,12 @@ def mbpp_stub(r):
     return f"{imports}{chr(10) if imports else ''}def {name}({args}):\n    \"\"\" {doc}\n    \"\"\"\n"
 
 
-def main(out, steps, eval_every, eval_n, lr, init, mode, prompts, loss):
+def main(out, steps, eval_every, eval_n, lr, init, mode, prompts, loss, teacher_quant):
     Path(out).mkdir(parents=True, exist_ok=True)
     metrics = open(Path(out) / "metrics.jsonl", "a")
     mixed = mode != "math"
-    log(f"output: {out}; mode {mode}, {loss} KL loss, {prompts} prompts, {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
+    assert teacher_quant == "none" or mode == "math", "a quantised teacher is only wired up for math"
+    log(f"output: {out}; mode {mode}, {loss} KL loss, teacher weights {teacher_quant}, {prompts} prompts, {steps} steps x {PROMPTS_PER_STEP} prompts x {N} answers, lr {lr}, "
         f"eval every {eval_every} steps on {eval_n} GSM8K test questions{' + all of HumanEval' if mixed else ''}")
 
     log("=== setup: GSM8K train (shuffled, seed 0) and test" + (", MBPP (all splits, shuffled), HumanEval" if mixed else ""))
@@ -102,6 +104,13 @@ def main(out, steps, eval_every, eval_n, lr, init, mode, prompts, loss):
         teachers[name] = AutoModelForCausalLM.from_pretrained(name, dtype=torch.bfloat16).cuda().eval()
         teachers[name].requires_grad_(False)
     general, coder = teachers[TEACHER], teachers.get(CODER)
+    train_teacher = general
+    if teacher_quant != "none":
+        # a second, quantised copy grades the training samples; the bf16 one stays for eval, so the held-out
+        # KL always measures distance to the real teacher
+        train_teacher = AutoModelForCausalLM.from_pretrained(TEACHER, dtype=torch.bfloat16).cuda().eval()
+        train_teacher.requires_grad_(False)
+        quantize_linears(train_teacher, {"fp8": fp8, "nvfp4": nvfp4}[teacher_quant])
     code_teacher = coder if mode == "mix-routed" else general
     optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=0.0)
     log(f"loaded in {time.time() - t:.0f}s, {torch.cuda.mem_get_info()[0] / 2**30:.1f} GiB free on the GPU")
@@ -170,7 +179,7 @@ def main(out, steps, eval_every, eval_n, lr, init, mode, prompts, loss):
                 f"peak GPU (torch) {torch.cuda.max_memory_allocated() / 2**30:.1f} GiB")
 
     def batch(i):
-        groups = [(general, chat(train_rows[i * n_math:(i + 1) * n_math]))]
+        groups = [(train_teacher, chat(train_rows[i * n_math:(i + 1) * n_math]))]
         if mixed:
             n_code = PROMPTS_PER_STEP - n_math
             groups.append((code_teacher, mbpp_chat([mbpp[(i * n_code + k) % len(mbpp)] for k in range(n_code)])))
@@ -203,5 +212,6 @@ if __name__ == "__main__":
     ap.add_argument("--mode", choices=MODES, default="math")
     ap.add_argument("--prompts", choices=("gsm8k", "metamath"), default="gsm8k")
     ap.add_argument("--loss", choices=("exact", "sampled"), default="exact")
+    ap.add_argument("--teacher-quant", choices=("none", "fp8", "nvfp4"), default="none")
     a = ap.parse_args()
-    main(a.out, a.steps, a.eval_every, a.eval_n, a.lr, a.init, a.mode, a.prompts, a.loss)
+    main(a.out, a.steps, a.eval_every, a.eval_n, a.lr, a.init, a.mode, a.prompts, a.loss, a.teacher_quant)
