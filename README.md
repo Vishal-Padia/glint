@@ -62,6 +62,13 @@ The questions the project is built to answer, and the short answers at this scal
 | general 7B | 82.3% | 91.5% |
 | coder 7B | 87.8% | 89.2% |
 
+The student's exact KL to each teacher before training, on its own answers (nats/token). On math it's closer to the coder, even though the general teacher is better at math: KL measures similarity, not quality.
+
+| student's answers | KL to coder | KL to general |
+| ----- | ----- | ----- |
+| HumanEval | 0.145 | 0.256 |
+| GSM8K | 0.099 | 0.115 |
+
 **Distillation on math** (general teacher, full GSM8K test, 1,319 questions):
 
 | | accuracy | KL to teacher |
