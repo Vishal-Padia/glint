@@ -1,3 +1,12 @@
+"""Full-vocabulary reverse KL, KL(student || teacher), in Triton.
+
+The kernel design follows Reflection's Beam tech report
+(https://reflection.ai/documents/beam-model-tech-report), section
+"Memory-Efficient Full-Vocabulary Reverse KL Computation via Blocking", Algorithm 1 (Blockwise reverse KL):
+chunk the token positions, tile over the vocabulary, keep online softmax statistics,
+release the logit buffers, and recompute the logits in the backward pass. This file is
+my own Triton implementation of that design at small scale, not a new kernel design.
+"""
 import torch
 import triton
 

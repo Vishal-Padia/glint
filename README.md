@@ -34,7 +34,7 @@ Tasks: GSM8K for math, MBPP for code training, and HumanEval for code eval.
 
 ## What's here
 
-- **A full-vocabulary reverse-KL kernel in Triton** (`glint/kl_kernel.py`). It computes the exact KL over all 151,665 tokens, forward and backward, without ever materialising the full `[tokens, vocab]` logits. It works like FlashAttention: tile over the vocabulary with an online log-sum-exp, and recompute in the backward pass.
+- **A full-vocabulary reverse-KL kernel in Triton** (`glint/kl_kernel.py`). It computes the exact KL over all 151,665 tokens, forward and backward, without ever materialising the full `[tokens, vocab]` logits. The kernel design follows Reflection's [Beam tech report](https://reflection.ai/documents/beam-model-tech-report), in the section "Memory-Efficient Full-Vocabulary Reverse KL Computation via Blocking" (Algorithm 1): chunk the token positions, tile over the vocabulary, keep online softmax statistics, release the logit buffers, and recompute the logits in the backward pass. Glint's kernel is a from-scratch Triton implementation of that design at small scale, not a new kernel design.
 - **A synchronous on-policy loop** (`glint/distill.py`). Each step, vLLM samples from the current student, the teacher(s) score the answers, the student takes one optimizer step on the kernel's loss, and the new weights are copied into vLLM in place. Prompts are routed to a teacher by the dataset they came from.
 - **Modal jobs** (`cloud/`) for every experiment: baselines, kernel tests and benchmarks, training runs, and the measurements behind the three questions below.
 
@@ -240,8 +240,8 @@ Stage A logs to Weights & Biases and reads `WANDB_API_KEY` from a `.env` file in
 
 ## References
 
-- Reflection, [Beam Model Technical Report](https://reflection.ai/documents/beam-model-tech-report), Section 4.3
+- Reflection, [Beam Model Technical Report](https://reflection.ai/documents/beam-model-tech-report), Section 4.3, and the section "Memory-Efficient Full-Vocabulary Reverse KL Computation via Blocking" with Algorithm 1 (blockwise reverse KL), which `glint/kl_kernel.py` implements
 - Thinking Machines, [On-Policy Distillation](https://thinkingmachines.ai/blog/on-policy-distillation/)
 - Agarwal et al., [Generalized Knowledge Distillation](https://arxiv.org/abs/2306.13649)
 - [prime-rl](https://github.com/PrimeIntellect-ai/prime-rl), whose `opd` is the sampled-token baseline
-- Dao et al., [FlashAttention](https://arxiv.org/abs/2205.14135), for the tiling and recompute pattern
+- Dao et al., [FlashAttention](https://arxiv.org/abs/2205.14135), the IO-aware tiling and recompute principles the Beam report's blocked KL builds on

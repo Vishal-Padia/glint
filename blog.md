@@ -31,15 +31,15 @@ One thing to check before anything else: a full-vocabulary KL only makes sense i
 
 ## A kernel that never builds the logits
 
-One row of logits is ~600 KB in fp32. A training batch of 16k tokens would need ~10 GB of logits per model. So I wrote a [Triton kernel](https://github.com/Vishal-Padia/glint/blob/main/glint/kl_kernel.py) that works like [FlashAttention](https://arxiv.org/abs/2205.14135): walk the vocabulary in tiles, keep a running max and sum, and never hold a full row.
+One row of logits is ~600 KB in fp32. A training batch of 16k tokens would need ~10 GB of logits per model. The kernel design here follows Reflection's [Beam tech report](https://reflection.ai/documents/beam-model-tech-report), in the section "Memory-Efficient Full-Vocabulary Reverse KL Computation via Blocking" (Algorithm 1): chunk the token positions, tile over the vocabulary, keep online softmax statistics, release the logit buffers, and recompute the logits in the backward pass. So I implemented the Beam report's blocked design in Triton: [my kernel](https://github.com/Vishal-Padia/glint/blob/main/glint/kl_kernel.py) is my own implementation of that design at small scale, not a new kernel design. As the report notes, it follows the same IO-aware principles as [FlashAttention](https://arxiv.org/abs/2205.14135): walk the vocabulary in tiles, keep a running max and sum, and never hold a full row.
 
-The trick that makes it one pass is rewriting the KL as
+Following the report's blockwise accumulation, each token's KL is built up one vocabulary tile at a time, using
 
 ```
 K = Σ p_v (s_v − t_v) + (lse_t − lse_s)
 ```
 
-where `s` and `t` are the raw student and teacher logits. The backward pass is even nicer: `∂K/∂s_j = p_j (log p_j − log q_j − K)`, no reductions needed.
+where `s` and `t` are the raw student and teacher logits. As in the report, the forward pass saves each token's KL and softmax normalizers, and the backward pass recomputes the logits chunk by chunk. With those saved, the gradient `∂K/∂s_j = p_j (log p_j − log q_j − K)` needs no reductions.
 
 ![Peak memory, PyTorch vs the fused kernel](https://raw.githubusercontent.com/Vishal-Padia/glint/main/figures/kernel_memory.png)
 
